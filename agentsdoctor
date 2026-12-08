@@ -1,0 +1,617 @@
+#!/usr/bin/env python3
+# agentsdoctor — the doctor for your AI agent instructions.
+#
+# Every coding agent wants its own file: CLAUDE.md, AGENTS.md,
+# .cursor/rules/*.mdc, .github/copilot-instructions.md, GEMINI.md…
+# Teams keep duplicate copies that silently drift apart.
+#
+# agentsdoctor audits the whole situation, scores it 0-100, and offers the
+# canonical cure: ONE source of truth (AGENTS.md, the open standard) plus
+# thin import shims where the tool supports imports (Claude Code's
+# "@AGENTS.md") and managed copies where it doesn't (Copilot).
+#
+#   agentsdoctor               # = audit .
+#   agentsdoctor sync          # plan (dry-run) the shims/copies
+#   agentsdoctor sync --yes    # write them
+#   agentsdoctor drift         # CI gate: exit 1 when files drift
+#
+# One file. Zero dependencies. Read-only unless you say --yes.
+#
+# Conventions are based on the public docs of the AGENTS.md standard
+# (https://agents.md) and Claude Code's @-import syntax.
+# MIT licensed.
+
+VERSION = "1.0.0"
+PROG = "agentsdoctor"
+
+import argparse
+import json
+import os
+import re
+import sys
+import time
+from pathlib import Path
+
+EXIT_OK = 0
+EXIT_FAIL = 1     # --fail-below triggered, or drift detected
+EXIT_USAGE = 2
+
+MANAGED_MARKER = "<!-- managed by agentsdoctor"
+
+CLAUDE_SHIM = (
+    f"{MANAGED_MARKER}: thin import shim — edit AGENTS.md instead -->\n"
+    "\n"
+    "@AGENTS.md\n"
+)
+
+SHIM_MAX_LINES = 8          # more than this next to the import = fat file
+SKIP_DIRS = {".git", "node_modules", "target", "dist", "build", ".venv",
+             "venv", "__pycache__", "vendor", ".dart_tool", ".cache"}
+
+BANDS = ((80, "healthy"), (50, "warning"), (0, "critical"))
+
+# What each tool reads. "coverage" tools only count for the coverage bonus.
+REGISTRY = [
+    # id, label, kind, paths (file or dir), legacy
+    ("agents",   "AGENTS.md (open standard: Codex, Cursor, OpenCode)", "source",
+     ["AGENTS.md"], []),
+    ("claude",   "Claude Code (CLAUDE.md)", "shim",
+     ["CLAUDE.md"], []),
+    ("cursor",   "Cursor (.cursor/rules)", "coverage",
+     [".cursor/rules"], [".cursorrules"]),
+    ("copilot",  "GitHub Copilot (.github/copilot-instructions.md)", "copy",
+     [".github/copilot-instructions.md"], []),
+    ("gemini",   "Gemini CLI (GEMINI.md)", "coverage",
+     ["GEMINI.md"], []),
+    ("windsurf", "Windsurf (.windsurf/rules)", "coverage",
+     [".windsurf/rules"], []),
+    ("cline",    "Cline (.clinerules)", "coverage",
+     [".clinerules"], []),
+    ("aider",    "Aider (CONVENTIONS.md)", "coverage",
+     ["CONVENTIONS.md"], []),
+    ("opencode", "OpenCode (.opencode)", "coverage",
+     [".opencode"], []),
+]
+
+
+class DoctorError(Exception):
+    """User-facing error."""
+
+
+# ---------------------------------------------------------------------------
+# small helpers
+# ---------------------------------------------------------------------------
+
+def _trunc(s, n):
+    return s if len(s) <= n else s[: n - 1] + "…"
+
+
+def band(score):
+    for threshold, name in BANDS:
+        if score >= threshold:
+            return name
+    return "critical"
+
+
+def read_text(path, cap=512 * 1024):
+    try:
+        with open(path, "r", encoding="utf-8", errors="replace") as fh:
+            return fh.read(cap)
+    except OSError:
+        return None
+
+
+def entry_exists(path, rel):
+    p = os.path.join(path, rel)
+    return os.path.exists(p)
+
+
+RULES_DIRS = {".cursor/rules", ".windsurf/rules", ".clinerules"}
+
+
+def tool_present(path, rel):
+    """A tool's config counts if the file exists — or the rules dir has
+    real rule files (.md/.mdc) inside, or a config dir has any content."""
+    p = os.path.join(path, rel)
+    if os.path.isfile(p):
+        return True
+    if os.path.isdir(p):
+        if rel in RULES_DIRS:
+            return bool(list(Path(p).glob("*.md"))
+                        or list(Path(p).glob("*.mdc")))
+        try:
+            return any(True for _ in os.scandir(p))
+        except OSError:
+            return False
+    return False
+
+
+def nonempty_lines(text):
+    return [l for l in (text or "").splitlines() if l.strip()]
+
+
+def is_claude_shim(text):
+    if text is None:
+        return False
+    lines = nonempty_lines(text)
+    has_import = any(re.match(r"^@\.?/?AGENTS\.md\b", l.strip())
+                     for l in lines)
+    return has_import and len(lines) <= SHIM_MAX_LINES
+
+
+def is_managed(text):
+    return bool(text) and text.lstrip().startswith(MANAGED_MARKER)
+
+
+def expected_copilot_copy(source_text):
+    return (f"{MANAGED_MARKER}: copy of AGENTS.md — edit AGENTS.md instead -->\n"
+            f"\n{source_text}")
+
+
+def nested_agents_md(path):
+    """AGENTS.md files in subdirectories (an intentional standard feature)."""
+    start = os.path.abspath(path)
+    found = []
+    for root, dirs, files in os.walk(start):
+        dirs[:] = sorted(d for d in dirs if d not in SKIP_DIRS)
+        if os.path.abspath(root) == start:
+            continue  # root handled separately
+        if "AGENTS.md" in files:
+            found.append(os.path.join(root, "AGENTS.md"))
+        if len(found) >= 50:
+            break
+    return found
+
+
+# ---------------------------------------------------------------------------
+# audit
+# ---------------------------------------------------------------------------
+
+def scan_repo(path):
+    """Collect the full agent-instruction situation of one repo."""
+    if not os.path.isdir(path):
+        raise DoctorError(f"not a directory: {path}")
+
+    source_text = read_text(os.path.join(path, "AGENTS.md"))
+
+    claude_text = read_text(os.path.join(path, "CLAUDE.md"))
+    if claude_text is None:
+        claude_state = "missing"
+    elif is_claude_shim(claude_text):
+        claude_state = "shim"
+    else:
+        claude_state = "fat"
+
+    copilot_path = os.path.join(path, ".github/copilot-instructions.md")
+    copilot_text = read_text(copilot_path)
+    if copilot_text is None:
+        copilot_state = "missing"
+    elif not is_managed(copilot_text):
+        copilot_state = "unmanaged"
+    elif source_text is None:
+        copilot_state = "orphan"      # managed copy, but no source anymore
+    elif copilot_text == expected_copilot_copy(source_text):
+        copilot_state = "in-sync"
+    else:
+        copilot_state = "stale"
+
+    coverage = []
+    for tool_id, label, kind, paths, _legacy in REGISTRY:
+        if kind != "coverage":
+            continue
+        if any(tool_present(path, p) for p in paths):
+            coverage.append(tool_id)
+
+    legacy = [rel for _tid, _lbl, _kind, _p, leg in REGISTRY
+              for rel in leg if entry_exists(path, rel)]
+
+    return {
+        "path": os.path.abspath(path),
+        "source": "present" if source_text is not None else "missing",
+        "source_lines": len(nonempty_lines(source_text)) if source_text else 0,
+        "claude": claude_state,
+        "claude_lines": len(nonempty_lines(claude_text)) if claude_text else 0,
+        "copilot": copilot_state,
+        "coverage": coverage,
+        "legacy": legacy,
+        "nested": nested_agents_md(path),
+    }
+
+
+WEIGHTS = {
+    "source": 40,
+    "claude_shim": 20,
+    "copilot_in_sync": 15,
+    "no_legacy": 10,
+    "coverage_per_tool": 5,
+    "coverage_cap": 15,
+}
+
+
+def score_repo(scan):
+    score = 0
+    if scan["source"] == "present":
+        score += WEIGHTS["source"]
+    if scan["claude"] == "shim":
+        score += WEIGHTS["claude_shim"]
+    if scan["copilot"] == "in-sync":
+        score += WEIGHTS["copilot_in_sync"]
+    if not scan["legacy"]:
+        score += WEIGHTS["no_legacy"]
+    score += min(WEIGHTS["coverage_cap"],
+                 len(scan["coverage"]) * WEIGHTS["coverage_per_tool"])
+    return min(score, 100)
+
+
+def issues_of(scan):
+    issues = []
+    if scan["source"] == "missing":
+        issues.append("no-source")
+    if scan["claude"] == "missing":
+        issues.append("no-claude")
+    elif scan["claude"] == "fat":
+        issues.append("claude-duplicate")
+    if scan["copilot"] == "missing":
+        issues.append("copilot-missing")
+    elif scan["copilot"] == "stale":
+        issues.append("copilot-stale")
+    elif scan["copilot"] == "unmanaged":
+        issues.append("copilot-unmanaged")
+    elif scan["copilot"] == "orphan":
+        issues.append("copilot-orphan")
+    for rel in scan["legacy"]:
+        issues.append(f"legacy:{rel}")
+    if not scan["coverage"]:
+        issues.append("low-coverage")
+    return issues
+
+
+def next_hint(scan, issues):
+    if "no-source" in issues:
+        return ("create AGENTS.md at the repo root — the open standard "
+                "read by Codex, Cursor, OpenCode and friends")
+    if "claude-duplicate" in issues:
+        return ("move Claude-specific bits into AGENTS.md, then: "
+                "agentsdoctor sync --tools claude --force")
+    if "copilot-missing" in issues:
+        return "agentsdoctor sync --tools copilot"
+    if "copilot-stale" in issues:
+        return "agentsdoctor sync --tools copilot   # refresh the copy"
+    if "copilot-unmanaged" in issues:
+        return ("copilot file is hand-made — diff it against AGENTS.md, "
+                "then: agentsdoctor sync --tools copilot --force")
+    if "low-coverage" in issues:
+        return "no other tool configs found (fine if you only use some agents)"
+    return "all good — run agentsdoctor drift in CI to keep it that way"
+
+
+def audit_repo(path):
+    scan = scan_repo(path)
+    score = score_repo(scan)
+    issues = issues_of(scan)
+    return {
+        "path": scan["path"],
+        "score": score,
+        "band": band(score),
+        "checks": {
+            "source": scan["source"] == "present",
+            "claude_shim": scan["claude"] == "shim",
+            "copilot_in_sync": scan["copilot"] == "in-sync",
+            "no_legacy": not scan["legacy"],
+        },
+        "claude_state": scan["claude"],
+        "copilot_state": scan["copilot"],
+        "coverage": scan["coverage"],
+        "legacy": scan["legacy"],
+        "source_lines": scan["source_lines"],
+        "claude_lines": scan["claude_lines"],
+        "nested": [os.path.relpath(n, path) for n in scan["nested"]],
+        "issues": issues,
+        "next": next_hint(scan, issues),
+    }
+
+
+# ---------------------------------------------------------------------------
+# sync
+# ---------------------------------------------------------------------------
+
+def sync_plan(path, tools, source_rel="AGENTS.md"):
+    """Compute what sync would do. Returns list of actions."""
+    source_path = os.path.join(path, source_rel)
+    source_text = read_text(source_path)
+    if source_text is None:
+        raise DoctorError(
+            f"{source_rel} not found — it is the source of truth.\n"
+            "Create it first (open standard), then sync.")
+
+    actions = []
+    if "claude" in tools:
+        cur = read_text(os.path.join(path, "CLAUDE.md"))
+        if cur is None:
+            actions.append({"tool": "claude", "target": "CLAUDE.md",
+                            "action": "create", "force": False})
+        elif is_claude_shim(cur):
+            actions.append({"tool": "claude", "target": "CLAUDE.md",
+                            "action": "refresh", "force": False})
+        else:
+            actions.append({"tool": "claude", "target": "CLAUDE.md",
+                            "action": "overwrite", "force": True})
+    if "copilot" in tools:
+        target = ".github/copilot-instructions.md"
+        cur = read_text(os.path.join(path, target))
+        expected = expected_copilot_copy(source_text)
+        if cur is None:
+            actions.append({"tool": "copilot", "target": target,
+                            "action": "create", "force": False})
+        elif is_managed(cur) and cur == expected:
+            actions.append({"tool": "copilot", "target": target,
+                            "action": "skip", "force": False})
+        elif is_managed(cur):
+            actions.append({"tool": "copilot", "target": target,
+                            "action": "refresh", "force": False})
+        else:
+            actions.append({"tool": "copilot", "target": target,
+                            "action": "overwrite", "force": True})
+    unknown = [t for t in tools if t not in ("claude", "copilot")]
+    if unknown:
+        raise DoctorError(f"unknown sync target(s): {', '.join(unknown)} "
+                          "(available: claude, copilot)")
+    return actions
+
+
+def apply_sync(path, actions, source_rel, assume_yes, force):
+    for act in actions:
+        if act["action"] == "skip":
+            print(f"  = {act['tool']}: {act['target']} already in sync")
+            continue
+        if act["action"] == "overwrite" and not force:
+            print(f"  ! {act['tool']}: {act['target']} exists with hand-made "
+                  "content — pass --force to overwrite")
+            continue
+        if not assume_yes:
+            print(f"  ~ {act['tool']}: would {act['action']} {act['target']}"
+                  + (" (needs --force)" if act["force"] else ""))
+            continue
+        source_text = read_text(os.path.join(path, source_rel))
+        target = os.path.join(path, act["target"])
+        content = (CLAUDE_SHIM if act["tool"] == "claude"
+                   else expected_copilot_copy(source_text))
+        os.makedirs(os.path.dirname(target) or ".", exist_ok=True)
+        with open(target, "w", encoding="utf-8") as fh:
+            fh.write(content)
+        print(f"  ✓ {act['tool']}: {act['action']}d {act['target']}")
+
+
+def cmd_sync(args):
+    path = os.path.abspath(args.path)
+    tools = [t.strip() for t in args.tools.split(",") if t.strip()]
+    source_rel = args.source
+    actions = sync_plan(path, tools, source_rel)
+    print(f"{PROG} sync — {path} (source: {source_rel})")
+    if not actions:
+        print("  nothing to do")
+    apply_sync(path, actions, source_rel, assume_yes=args.yes,
+               force=args.force)
+    if not args.yes:
+        print("(dry run: pass --yes to write)")
+        return EXIT_OK
+    print("next: agentsdoctor drift   # wire this into CI")
+    return EXIT_OK
+
+
+# ---------------------------------------------------------------------------
+# drift (CI gate)
+# ---------------------------------------------------------------------------
+
+def cmd_drift(args):
+    path = os.path.abspath(args.path)
+    tools = [t.strip() for t in args.tools.split(",") if t.strip()]
+    source_text = read_text(os.path.join(path, args.source))
+    required = set(args.require.split(",")) if args.require else set()
+
+    managed = 0
+    drifted = []
+    print(f"{PROG} drift — {path}")
+
+    for tool in tools:
+        if tool == "claude":
+            cur = read_text(os.path.join(path, "CLAUDE.md"))
+            if cur is None:
+                if tool in required:
+                    drifted.append(("claude", "CLAUDE.md missing"))
+                continue
+            if is_managed(cur):
+                managed += 1
+                if cur.strip() != CLAUDE_SHIM.strip():
+                    drifted.append(("claude", "shim content drifted"))
+            # hand-made shims are audit's business, not drift's
+        elif tool == "copilot":
+            cur = read_text(os.path.join(
+                path, ".github/copilot-instructions.md"))
+            if cur is None:
+                if tool in required:
+                    drifted.append(("copilot", "copilot file missing"))
+                continue
+            if is_managed(cur):
+                managed += 1
+                if source_text is None or cur != expected_copilot_copy(source_text):
+                    drifted.append(("copilot", "copy is stale"))
+        else:
+            raise DoctorError(f"unknown target: {tool}")
+
+    if managed == 0 and not drifted:
+        print("  nothing is managed by agentsdoctor — run sync first")
+        return EXIT_FAIL
+
+    if drifted:
+        for tool, why in drifted:
+            print(f"  ✗ {tool}: {why}")
+        print(f"RESULT: DRIFT ({len(drifted)})")
+        return EXIT_FAIL
+    print(f"  ✓ all {managed} managed file(s) in sync with {args.source}")
+    print("RESULT: CLEAN")
+    return EXIT_OK
+
+
+# ---------------------------------------------------------------------------
+# render / cmd: audit
+# ---------------------------------------------------------------------------
+
+STATE_ICON = {"present": "✓", "shim": "✓", "in-sync": "✓",
+              "missing": "✗", "fat": "!", "stale": "!", "unmanaged": "?",
+              "orphan": "!"}
+
+
+def render_audit(rec, pal):
+    lines = []
+    checks = [
+        ("AGENTS.md (source of truth)", rec["checks"]["source"],
+         f"{rec['source_lines']} lines" if rec["checks"]["source"] else "not found"),
+        ("CLAUDE.md (Claude Code)", rec["checks"]["claude_shim"],
+         {"shim": "thin @AGENTS.md shim",
+          "fat": f"fat duplicate ({rec['claude_lines']} lines) — drift risk",
+          "missing": "not found"}[rec["claude_state"]]),
+        ("copilot-instructions.md", rec["checks"]["copilot_in_sync"],
+         {"in-sync": "managed copy in sync", "missing": "not found",
+          "stale": "managed copy is stale",
+          "unmanaged": "hand-made (not managed)",
+          "orphan": "copy without AGENTS.md source"}[rec["copilot_state"]]),
+        ("legacy .cursorrules", rec["checks"]["no_legacy"],
+         "absent (good)" if rec["checks"]["no_legacy"]
+         else "present — legacy, migrate to AGENTS.md"),
+    ]
+    for label, ok, detail in checks:
+        icon = pal.green("✓") if ok else pal.red("✗")
+        lines.append(f"  {icon} {label:<28} {pal.dim(detail)}")
+    if rec["coverage"]:
+        lines.append(f"  + coverage: {', '.join(rec['coverage'])}")
+    if rec["nested"]:
+        lines.append(pal.dim(f"  + nested AGENTS.md: "
+                              f"{', '.join(rec['nested'][:5])}"))
+    lines.append("")
+    score = str(rec["score"])
+    color = {"healthy": "green", "warning": "yellow", "critical": "red"}[rec["band"]]
+    lines.append(f"score: {getattr(pal, color)(score + '/100')} "
+                 f"({rec['band']})")
+    if rec["issues"]:
+        lines.append("issues: " + ", ".join(rec["issues"]))
+    lines.append(pal.dim(f"next: {rec['next']}"))
+    return "\n".join(lines)
+
+
+def cmd_audit(args):
+    path = os.path.abspath(args.path)
+    rec = audit_repo(path)
+    if args.json:
+        print(json.dumps({"tool": PROG, "version": VERSION,
+                          "repo": rec}, ensure_ascii=False, indent=2))
+        return EXIT_OK if rec["score"] >= (args.fail_below or 0) else EXIT_FAIL
+    pal = Palette(args.color and sys.stdout.isatty())
+    print(pal.bold(f"{PROG} {VERSION} — auditing {path}"))
+    print()
+    print(render_audit(rec, pal))
+    if args.fail_below is not None and rec["score"] < args.fail_below:
+        print()
+        print(f"--fail-below {args.fail_below}: score {rec['score']} "
+              "is below threshold", file=sys.stderr)
+        return EXIT_FAIL
+    return EXIT_OK
+
+
+class Palette:
+    def __init__(self, enabled):
+        self.on = enabled
+
+    def _w(self, code, text):
+        return f"\033[{code}m{text}\033[0m" if self.on else text
+
+    def green(self, t): return self._w(32, t)
+    def red(self, t): return self._w(31, t)
+    def yellow(self, t): return self._w(33, t)
+    def dim(self, t): return self._w(2, t)
+    def bold(self, t): return self._w(1, t)
+
+
+# ---------------------------------------------------------------------------
+# entry point
+# ---------------------------------------------------------------------------
+
+def build_parser():
+    parser = argparse.ArgumentParser(
+        prog=PROG,
+        description=("The doctor for your AI agent instructions: audit "
+                     "CLAUDE.md / AGENTS.md / .cursor rules / Copilot files, "
+                     "score the setup, cure duplicates with thin import "
+                     "shims, and gate CI on drift."),
+        epilog=("examples:\n"
+                "  agentsdoctor\n"
+                "  agentsdoctor audit ~/myproject --json\n"
+                "  agentsdoctor audit . --fail-below 80\n"
+                "  agentsdoctor sync                # dry-run plan\n"
+                "  agentsdoctor sync --yes          # write shims/copies\n"
+                "  agentsdoctor sync --tools copilot --yes\n"
+                "  agentsdoctor drift --require claude,copilot\n"),
+        formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = parser.add_subparsers(dest="command")
+
+    p_audit = sub.add_parser("audit", help="scan a repo and score it (default)")
+    p_audit.add_argument("path", nargs="?", default=".")
+    p_audit.add_argument("--json", action="store_true")
+    p_audit.add_argument("--fail-below", type=int, metavar="N", default=None)
+    p_audit.add_argument("--color", dest="color", action="store_true",
+                         default=None)
+    p_audit.add_argument("--no-color", dest="color", action="store_false")
+    p_audit.set_defaults(func=cmd_audit)
+
+    p_sync = sub.add_parser("sync", help="write thin shims / managed copies "
+                                         "(dry-run by default)")
+    p_sync.add_argument("path", nargs="?", default=".")
+    p_sync.add_argument("--tools", default="claude,copilot",
+                        help="comma list: claude, copilot")
+    p_sync.add_argument("--source", default="AGENTS.md",
+                        help="source of truth file (default AGENTS.md)")
+    p_sync.add_argument("--yes", action="store_true", help="actually write")
+    p_sync.add_argument("--force", action="store_true",
+                        help="overwrite hand-made files (dangerous)")
+    p_sync.set_defaults(func=cmd_sync)
+
+    p_drift = sub.add_parser("drift", help="CI gate: exit 1 on drift")
+    p_drift.add_argument("path", nargs="?", default=".")
+    p_drift.add_argument("--tools", default="claude,copilot")
+    p_drift.add_argument("--source", default="AGENTS.md")
+    p_drift.add_argument("--require", metavar="LIST", default=None,
+                         help="tools whose files MUST exist")
+    p_drift.set_defaults(func=cmd_drift)
+
+    p_ver = sub.add_parser("version", help="print version")
+
+    def cmd_version(_a):
+        print(f"{PROG} {VERSION}")
+        return EXIT_OK
+
+    p_ver.set_defaults(func=cmd_version)
+    return parser
+
+
+def main(argv=None):
+    argv = list(sys.argv[1:] if argv is None else argv)
+    if not argv:
+        argv = ["audit", "."]
+    elif argv[0] in ("audit", "sync", "drift") and len(argv) == 1:
+        argv.append(".")
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    if not getattr(args, "func", None):
+        parser.print_help()
+        return EXIT_USAGE
+    try:
+        return args.func(args)
+    except DoctorError as e:
+        print(f"{PROG}: error: {e}", file=sys.stderr)
+        return EXIT_USAGE
+    except KeyboardInterrupt:
+        return 130
+
+
+if __name__ == "__main__":
+    sys.exit(main())
