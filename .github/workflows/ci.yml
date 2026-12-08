@@ -21,7 +21,7 @@ jobs:
       - name: Syntax check
         run: python -m py_compile agentsdoctor
 
-      - name: Tests (hermetic: pure filesystem, no network)
+      - name: "Tests (hermetic: pure filesystem, no network)"
         run: bash tests/run_tests.sh
 
       - name: "Self-check: the repo is its own patient"
